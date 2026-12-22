@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI Vacancy Checker</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">AI</div>
+        <div>
+          <h1 class="title">AI Vacancy Checker</h1>
+          <p class="subtitle">Экспресс-разбор с вкладки</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button type="button" id="openTrackerBtn" class="icon-btn" title="Открыть трекер">
+          Трекер
+        </button>
+        <button type="button" id="openCompareBtn" class="icon-btn" title="Открыть сравнение">
+          Сравнить
+        </button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button type="button" id="tabCheckBtn" class="tab active" role="tab" aria-selected="true">
+        Проверка
+      </button>
+      <button type="button" id="tabProfileBtn" class="tab" role="tab" aria-selected="false">
+        Профиль и API
+      </button>
+    </nav>
+
+    <main id="checkView" class="view">
+      <div class="meta-bar">
+        <span id="pageSourceInfo" class="muted truncate">Вкладка не считана</span>
+        <button type="button" id="grabPageBtn" class="btn-secondary btn-sm">
+          Забрать текст
+        </button>
+      </div>
+
+      <label class="field">
+        <span class="label-row">
+          <span>Текст вакансии</span>
+          <span id="charCount" class="muted">0 / 16000</span>
+        </span>
+        <textarea
+          id="vacancyText"
+          rows="7"
+          placeholder="Выдели описание вакансии на странице и нажми «Забрать текст», либо вставь вручную..."
+        ></textarea>
+      </label>
+
+      <div class="row-2">
+        <label class="field">
+          <span>Язык письма</span>
+          <select id="letterLang">
+            <option value="auto">Авто (по вакансии)</option>
+            <option value="ru">Русский</option>
+            <option value="uk">Українська</option>
+            <option value="en">English</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Формат письма</span>
+          <select id="letterFormat">
+            <option value="short">Короткое (3–5 предл.)</option>
+            <option value="full">Полное</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="actions">
+        <button type="button" id="analyzeBtn" class="btn-primary flex-1">
+          Проанализировать
+        </button>
+        <button type="button" id="openSiteBtn" class="btn-secondary" title="Открыть анализатор на сайте">
+          Сайт ↗
+        </button>
+      </div>
+
+      <div id="statusBox" class="status hidden" role="status"></div>
+      <section id="resultCard" class="result hidden"></section>
+    </main>
+
+    <section id="profileView" class="view hidden">
+      <p class="hint">
+        Профиль хранится локально в браузере (<code>chrome.storage.local</code>) и отправляется только при нажатии «Проанализировать».
+      </p>
+
+      <label class="field">
+        <span>Имя для подписи (опционально)</span>
+        <input id="profileFullName" type="text" placeholder="Например: Артем Ракітенко" />
+      </label>
+
+      <label class="field">
+        <span>Навыки</span>
+        <textarea
+          id="profileSkills"
+          rows="3"
+          placeholder="HTML, CSS, JavaScript, TypeScript, React, Next.js, SQL, Postman..."
+        ></textarea>
+      </label>
+
+      <label class="field">
+        <span>Опыт</span>
+        <textarea
+          id="profileExperience"
+          rows="2"
+          placeholder="Учебные и pet-проекты, 4 курс КН, без коммерческого опыта..."
+        ></textarea>
+      </label>
+
+      <label class="field">
+        <span>Пожелания и ограничения</span>
+        <textarea
+          id="profilePreferences"
+          rows="2"
+          placeholder="Удалёнка, гибкий график, без холодных продаж..."
+        ></textarea>
+      </label>
+
+      <label class="field">
+        <span>Адрес API сервера</span>
+        <input id="apiBaseUrl" type="url" placeholder="https://ai-vacancy-checker.vercel.app" />
+        <div class="quick-links">
+          <button type="button" id="useProdUrlBtn" class="link-btn">Prod (Vercel)</button>
+          <button type="button" id="useLocalUrlBtn" class="link-btn">Local (3000)</button>
+        </div>
+      </label>
+
+      <button type="button" id="saveProfileBtn" class="btn-primary full">
+        Сохранить профиль
+      </button>
+      <div id="profileStatus" class="status hidden" role="status"></div>
+    </section>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,36 +1,48 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# AI Vacancy Checker
 
-## Getting Started
+Веб-приложение для AI-разбора вакансий под профиль кандидата, генерации сопроводительных писем, сравнения предложений, трекинга откликов и тренировки собеседований.
 
-First, run the development server:
+## Основные возможности
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+- **Анализатор вакансий (`/check`)** — сопоставление текста вакансии с профилем кандидата (пресеты ролей `QA`, `Frontend`, `Support`, плюс пользовательские пресеты с именем для подписи). Выдаёт оценку совпадения (`fitScore` / `matchPercent`), вердикт (`apply`, `maybe`, `risk`, `skip`), сильные стороны, пробелы, красные флаги, вопросы для HR и сопроводительное письмо.
+- **Пересборка сопроводительного письма (`/api/letter`)** — настройка языка (`auto`, `ru`, `uk`, `en`), формата (короткое / полное) и тона.
+- **Симулятор интервью (`/interview/[id]`)** — 5 вопросов по реальным пробелам вакансии с пошаговым разбором, строгой шкалой оценки (`0–100`), перехватом `SAFETY`-блокировок и итоговым чек-листом, который сохраняется в трекер.
+- **Сравнение вакансий (`/compare`)** — сопоставление 2–3 сохранённых разборов без повторных запросов к ИИ, подсветка общих пробелов и копирование таблицы в Markdown.
+- **Трекер откликов и телеметрия (`/tracker`)** — статусы воронки, фильтры по вердикту и поиску, заметки, мини-аналитика, импорт/экспорт базы в JSON, журнал вызовов моделей с экспортом в CSV (UTF-8 для Excel) и демонстрационный набор данных для офлайн-показа.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Архитектура и устойчивость
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+- **Стек:** Next.js 16 (App Router, Turbopack), TypeScript, Tailwind CSS, `@google/genai`, Zod, Lucide React.
+- **Отказоустойчивость ИИ:** цепочка фолбэк-моделей (`gemini-3.5-flash-lite` → `gemini-3.8-flash` → `gemini-4-hydrogen`), повторные попытки при временных ошибках (`503` / `429`), строгая валидация ответов через Zod (`lib/schema.ts`), перехват `SAFETY`-блокировок.
+- **Безопасность API (`lib/apiSecurity.ts`):** проверка `Origin` + CORS preflight (`OPTIONS`) с поддержкой доверенных доменов и `chrome-extension://`, ограничение размера тела запроса (60 КБ) и in-memory rate limiting на всех трёх маршрутах (`/api/analyze`, `/api/letter`, `/api/interview`).
+- **Слой хранения (`lib/storage.ts`):** на этапе v1.0 данные изолированы в `localStorage` с валидацией импорта, что позволяет подключить облачную БД в следующих версиях без переписывания UI.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Локальный запуск
 
-## Learn More
+1. Установи зависимости:
+   ```bash
+   npm install
+   ```
+2. Скопируй `.env.example` в `.env.local` и укажи свой `GEMINI_API_KEY`.
+3. Запусти dev-сервер:
+   ```bash
+   npm run dev
+   ```
+4. Проверь типы и продакшен-сборку:
+   ```bash
+   npx tsc --noEmit && npm run build
+   ```
 
-To learn more about Next.js, take a look at the following resources:
+## Переменные окружения
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+| Переменная | Обязательна | Описание |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Да | API-ключ Gemini на серверной стороне |
+| `ALLOWED_ORIGINS` | Нет | Доп. разрешённые CORS-источники через запятую |
+| `ALLOWED_EXTENSION_IDS` | Нет | Разрешённые ID расширений Chrome через запятую |
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Дорожная карта
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- `v1.0` — веб-приложение, AI-пайплайн, трекер, сравнение, телеметрия, деплой на Vercel.
+- `v1.1` — расширение Google Chrome (Manifest V3) для отправки вакансии в анализатор со страницы сайта.
+- `v2.0` — авторизация (Google OAuth) и серверная база данных для синхронизации между устройствами.

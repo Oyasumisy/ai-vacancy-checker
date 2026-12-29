@@ -12,6 +12,15 @@ import type { ProfilePreset, UserProfile } from "@/types/vacancy";
 interface ProfileFormProps {
   profile: UserProfile;
   onChange: (updated: UserProfile) => void;
+  presets?: ProfilePreset[];
+  onSavePreset?: (
+    name: string,
+    profile: UserProfile,
+    existingId?: string
+  ) => Promise<ProfilePreset[]> | ProfilePreset[];
+  onDeletePreset?: (id: string) => Promise<ProfilePreset[]> | ProfilePreset[];
+  isCloud?: boolean;
+  syncStatus?: "idle" | "saving" | "saved" | "error";
 }
 
 const QUICK_TEMPLATES: Array<{
@@ -43,19 +52,36 @@ const QUICK_TEMPLATES: Array<{
   },
 ];
 
-export function ProfileForm({ profile, onChange }: ProfileFormProps) {
-  const [presets, setPresets] = useState<ProfilePreset[]>([]);
+export function ProfileForm({
+  profile,
+  onChange,
+  presets: controlledPresets,
+  onSavePreset,
+  onDeletePreset,
+  isCloud = false,
+  syncStatus = "idle",
+}: ProfileFormProps) {
+  const [localPresets, setLocalPresets] = useState<ProfilePreset[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [presetName, setPresetName] = useState("");
   const [presetMessage, setPresetMessage] = useState<string | null>(null);
+  const [presetError, setPresetError] = useState(false);
+  const [presetBusy, setPresetBusy] = useState(false);
+
+  const isControlled = controlledPresets !== undefined;
+  const presets = isControlled ? controlledPresets : localPresets;
 
   useEffect(() => {
-    setPresets(loadProfilePresets());
-  }, []);
+    if (isControlled) return;
+    setLocalPresets(loadProfilePresets());
+  }, [isControlled]);
 
   function handleFieldChange(field: keyof UserProfile, value: string) {
     onChange({ ...profile, [field]: value });
-    if (presetMessage) setPresetMessage(null);
+    if (presetMessage) {
+      setPresetMessage(null);
+      setPresetError(false);
+    }
   }
 
   function handleApplyTemplate(template: (typeof QUICK_TEMPLATES)[number]) {
@@ -67,6 +93,7 @@ export function ProfileForm({ profile, onChange }: ProfileFormProps) {
     });
     setActivePresetId(null);
     setPresetName(template.label);
+    setPresetError(false);
     setPresetMessage(`Подставлен шаблон «${template.label}».`);
   }
 
@@ -79,16 +106,19 @@ export function ProfileForm({ profile, onChange }: ProfileFormProps) {
     });
     setActivePresetId(preset.id);
     setPresetName(preset.name);
+    setPresetError(false);
     setPresetMessage(`Применён пресет «${preset.name}».`);
   }
 
-  function handleSavePreset() {
+  async function handleSavePreset() {
     const cleanName = presetName.trim();
     if (!cleanName) {
+      setPresetError(true);
       setPresetMessage("Укажи название пресета (например, Manual QA).");
       return;
     }
     if (profile.skills.trim().length < 2) {
+      setPresetError(true);
       setPresetMessage("Сначала заполни хотя бы пару навыков.");
       return;
     }
@@ -96,28 +126,65 @@ export function ProfileForm({ profile, onChange }: ProfileFormProps) {
     const existing = presets.find(
       (preset) => preset.name.toLowerCase() === cleanName.toLowerCase()
     );
-    const updated = saveProfilePreset(cleanName, profile, existing?.id);
-    setPresets(updated);
-    const saved = updated.find(
-      (preset) => preset.name.toLowerCase() === cleanName.toLowerCase()
-    );
-    setActivePresetId(saved?.id ?? null);
-    setPresetMessage(
-      existing
-        ? `Пресет «${cleanName}» обновлён.`
-        : `Пресет «${cleanName}» сохранён.`
-    );
+
+    setPresetBusy(true);
+    setPresetError(false);
+
+    try {
+      const updated = onSavePreset
+        ? await onSavePreset(cleanName, profile, existing?.id)
+        : saveProfilePreset(cleanName, profile, existing?.id);
+
+      if (!isControlled) {
+        setLocalPresets(updated);
+      }
+
+      const saved = updated.find(
+        (preset) => preset.name.toLowerCase() === cleanName.toLowerCase()
+      );
+      setActivePresetId(saved?.id ?? null);
+      setPresetMessage(
+        existing
+          ? `Пресет «${cleanName}» обновлён.`
+          : `Пресет «${cleanName}» сохранён.`
+      );
+    } catch (err) {
+      setPresetError(true);
+      setPresetMessage(
+        err instanceof Error ? err.message : "Не удалось сохранить пресет."
+      );
+    } finally {
+      setPresetBusy(false);
+    }
   }
 
-  function handleDeletePreset(id: string) {
+  async function handleDeletePreset(id: string) {
     const target = presets.find((preset) => preset.id === id);
-    const updated = deleteProfilePreset(id);
-    setPresets(updated);
-    if (activePresetId === id) {
-      setActivePresetId(null);
-    }
-    if (target) {
-      setPresetMessage(`Пресет «${target.name}» удалён.`);
+    setPresetBusy(true);
+    setPresetError(false);
+
+    try {
+      const updated = onDeletePreset
+        ? await onDeletePreset(id)
+        : deleteProfilePreset(id);
+
+      if (!isControlled) {
+        setLocalPresets(updated);
+      }
+
+      if (activePresetId === id) {
+        setActivePresetId(null);
+      }
+      if (target) {
+        setPresetMessage(`Пресет «${target.name}» удалён.`);
+      }
+    } catch (err) {
+      setPresetError(true);
+      setPresetMessage(
+        err instanceof Error ? err.message : "Не удалось удалить пресет."
+      );
+    } finally {
+      setPresetBusy(false);
     }
   }
 
@@ -127,6 +194,29 @@ export function ProfileForm({ profile, onChange }: ProfileFormProps) {
         <div className="flex items-center gap-2">
           <User className="h-5 w-5 text-emerald-400" />
           <h2 className="text-base font-semibold text-zinc-100">Твой профиль</h2>
+          {isCloud ? (
+            <span
+              className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                syncStatus === "error"
+                  ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                  : syncStatus === "saving"
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                    : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+              }`}
+            >
+              {syncStatus === "saving"
+                ? "Сохранение..."
+                : syncStatus === "saved"
+                  ? "Сохранено в облаке"
+                  : syncStatus === "error"
+                    ? "Ошибка синхр."
+                    : "Облако"}
+            </span>
+          ) : (
+            <span className="rounded-full border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[10px] font-medium text-zinc-400">
+              Локально
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -168,9 +258,10 @@ export function ProfileForm({ profile, onChange }: ProfileFormProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleDeletePreset(preset.id)}
+                    disabled={presetBusy}
+                    onClick={() => void handleDeletePreset(preset.id)}
                     aria-label={`Удалить пресет ${preset.name}`}
-                    className="rounded-full p-0.5 text-zinc-500 transition hover:text-rose-300"
+                    className="rounded-full p-0.5 text-zinc-500 transition hover:text-rose-300 disabled:opacity-40"
                   >
                     <Trash2 className="h-3 w-3" />
                   </button>
@@ -188,7 +279,7 @@ export function ProfileForm({ profile, onChange }: ProfileFormProps) {
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                handleSavePreset();
+                void handleSavePreset();
               }
             }}
             placeholder="Название пресета (напр. Manual QA)"
@@ -196,8 +287,9 @@ export function ProfileForm({ profile, onChange }: ProfileFormProps) {
           />
           <button
             type="button"
-            onClick={handleSavePreset}
-            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
+            disabled={presetBusy}
+            onClick={() => void handleSavePreset()}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:text-emerald-300 disabled:opacity-50"
           >
             <BookmarkPlus className="h-3.5 w-3.5" />
             Сохранить
@@ -205,7 +297,13 @@ export function ProfileForm({ profile, onChange }: ProfileFormProps) {
         </div>
 
         {presetMessage && (
-          <p className="text-[11px] text-emerald-300">{presetMessage}</p>
+          <p
+            className={`text-[11px] ${
+              presetError ? "text-rose-300" : "text-emerald-300"
+            }`}
+          >
+            {presetMessage}
+          </p>
         )}
       </div>
 

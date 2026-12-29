@@ -12,19 +12,34 @@ import {
   Trash2,
 } from "lucide-react";
 import { ResultCard } from "@/components/ResultCard";
-import { loadDemoData } from "@/lib/demoData";
+import {
+  clearCloudHistory,
+  deleteCloudHistoryItem,
+  loadCloudHistory,
+  updateCloudHistoryCoverLetter,
+  updateCloudHistoryMeta,
+  upsertCloudHistoryItem,
+} from "@/lib/cloudStorage";
+import {
+  createDemoHistoryItems,
+  loadDemoData,
+  seedDemoTelemetry,
+} from "@/lib/demoData";
 import {
   clearHistory,
   clearTelemetry,
   deleteHistoryItem,
-  exportHistoryAsJson,
   exportTelemetryAsCsv,
   importHistoryFromJson,
   loadHistory,
   loadTelemetry,
+  normalizeLastInterview,
+  normalizeStatus,
   updateHistoryItemMeta,
 } from "@/lib/storage";
+import { useAuthMode } from "@/lib/useAuthMode";
 import type {
+  AnalysisResult,
   ApplicationStatus,
   HistoryItem,
   TelemetryEvent,
@@ -82,6 +97,10 @@ const VERDICT_META = {
 } as const;
 
 type VerdictKey = keyof typeof VERDICT_META;
+type NoteTimer = ReturnType<typeof setTimeout>;
+type NoteTimerMap = Map<string, NoteTimer>;
+
+const NOTES_SAVE_DEBOUNCE_MS = 600;
 
 function resolveVerdict(value: unknown): VerdictKey {
   if (typeof value === "string") {
@@ -124,8 +143,12 @@ function getMatchScore(result: HistoryItem["result"]): number {
 }
 
 export default function TrackerPage() {
+  const { userId, authReady, isCloud, syncVersion } = useAuthMode();
+
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [telemetry, setTelemetry] = useState<TelemetryEvent[]>([]);
+  const [isStorageLoading, setIsStorageLoading] = useState(true);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [showTelemetry, setShowTelemetry] = useState(false);
   const [filter, setFilter] = useState<"all" | ApplicationStatus>("all");
   const [search, setSearch] = useState("");
@@ -133,13 +156,84 @@ export default function TrackerPage() {
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const noteTimersRef = useRef<NoteTimerMap>(new Map());
+  const activeUserIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const loaded = loadHistory();
-    setItems(loaded);
-    setTelemetry(loadTelemetry());
-    if (loaded[0]) setSelectedId(loaded[0].id);
+    activeUserIdRef.current = userId;
+  }, [userId]);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of noteTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      noteTimersRef.current.clear();
+    };
   }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+
+    let active = true;
+    const capturedUserId = userId;
+
+    for (const timer of noteTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    noteTimersRef.current.clear();
+
+    async function hydrate() {
+      setStorageError(null);
+      setTelemetry(loadTelemetry());
+
+      if (!isCloud) {
+        const loaded = loadHistory();
+        if (!active) return;
+        setItems(loaded);
+        setSelectedId((prev) =>
+          prev && loaded.some((entry) => entry.id === prev)
+            ? prev
+            : (loaded[0]?.id ?? null)
+        );
+        setIsStorageLoading(false);
+        return;
+      }
+
+      setIsStorageLoading(true);
+      try {
+        const loaded = await loadCloudHistory();
+        if (!active || activeUserIdRef.current !== capturedUserId) return;
+        setItems(loaded);
+        setSelectedId((prev) =>
+          prev && loaded.some((entry) => entry.id === prev)
+            ? prev
+            : (loaded[0]?.id ?? null)
+        );
+      } catch (err) {
+        if (!active || activeUserIdRef.current !== capturedUserId) return;
+        setStorageError(
+          err instanceof Error
+            ? `Не удалось загрузить вакансии из облака: ${err.message}`
+            : "Не удалось загрузить вакансии из облака."
+        );
+      } finally {
+        if (active && activeUserIdRef.current === capturedUserId) {
+          setIsStorageLoading(false);
+        }
+      }
+    }
+
+    void hydrate();
+
+    return () => {
+      active = false;
+      for (const timer of noteTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      noteTimersRef.current.clear();
+    };
+  }, [authReady, isCloud, userId, syncVersion]);
 
   const counts = useMemo(() => {
     const map: Record<ApplicationStatus, number> = {
@@ -287,12 +381,69 @@ export default function TrackerPage() {
     setSearch("");
   }
 
-  function handleStatusChange(id: string, status: ApplicationStatus) {
-    setItems(updateHistoryItemMeta(id, { status }));
+  async function handleStatusChange(id: string, status: ApplicationStatus) {
+    setStorageError(null);
+
+    if (!isCloud) {
+      setItems(updateHistoryItemMeta(id, { status }));
+      return;
+    }
+
+    const prevStatus = items.find((item) => item.id === id)?.status ?? "draft";
+    const capturedUserId = userId;
+    setItems((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, status } : item))
+    );
+
+    try {
+      await updateCloudHistoryMeta(id, { status });
+    } catch (err) {
+      if (activeUserIdRef.current !== capturedUserId) return;
+      setItems((prev) =>
+        prev.map((item) =>
+          item.id === id ? { ...item, status: prevStatus } : item
+        )
+      );
+      setStorageError(
+        err instanceof Error
+          ? `Не удалось обновить статус: ${err.message}`
+          : "Не удалось обновить статус."
+      );
+    }
   }
 
   function handleNotesChange(id: string, notes: string) {
-    setItems(updateHistoryItemMeta(id, { notes }));
+    setStorageError(null);
+
+    if (!isCloud) {
+      setItems(updateHistoryItemMeta(id, { notes }));
+      return;
+    }
+
+    const capturedUserId = userId;
+    setItems((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, notes } : item))
+    );
+
+    const prevTimer = noteTimersRef.current.get(id);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+    }
+
+    const timer = setTimeout(() => {
+      noteTimersRef.current.delete(id);
+      if (activeUserIdRef.current !== capturedUserId) return;
+      updateCloudHistoryMeta(id, { notes }).catch((err) => {
+        if (activeUserIdRef.current !== capturedUserId) return;
+        setStorageError(
+          err instanceof Error
+            ? `Не удалось сохранить заметку: ${err.message}`
+            : "Не удалось сохранить заметку."
+        );
+      });
+    }, NOTES_SAVE_DEBOUNCE_MS);
+
+    noteTimersRef.current.set(id, timer);
   }
 
   function handleLetterUpdated(coverLetter: string, targetId?: string | null) {
@@ -304,9 +455,47 @@ export default function TrackerPage() {
           : item
       )
     );
+
+    if (isCloud) {
+      const capturedUserId = userId;
+      updateCloudHistoryCoverLetter(targetId, coverLetter).catch((err) => {
+        if (activeUserIdRef.current !== capturedUserId) return;
+        setStorageError(
+          err instanceof Error
+            ? `Не удалось сохранить письмо в облако: ${err.message}`
+            : "Не удалось сохранить письмо в облако."
+        );
+      });
+    }
   }
 
-  function handleDelete(id: string) {
+  async function handleDelete(id: string) {
+    setStorageError(null);
+
+    const timer = noteTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      noteTimersRef.current.delete(id);
+    }
+
+    if (isCloud) {
+      try {
+        await deleteCloudHistoryItem(id);
+        const next = items.filter((item) => item.id !== id);
+        setItems(next);
+        if (selectedId === id) {
+          setSelectedId(next[0]?.id ?? null);
+        }
+      } catch (err) {
+        setStorageError(
+          err instanceof Error
+            ? `Не удалось удалить запись: ${err.message}`
+            : "Не удалось удалить запись."
+        );
+      }
+      return;
+    }
+
     const next = deleteHistoryItem(id);
     setItems(next);
     if (selectedId === id) {
@@ -314,7 +503,31 @@ export default function TrackerPage() {
     }
   }
 
-  function handleClear() {
+  async function handleClear() {
+    setStorageError(null);
+
+    for (const timer of noteTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    noteTimersRef.current.clear();
+
+    if (isCloud) {
+      try {
+        await clearCloudHistory();
+        setItems([]);
+        setSelectedId(null);
+        setBackupMessage(null);
+        resetFilters();
+      } catch (err) {
+        setStorageError(
+          err instanceof Error
+            ? `Не удалось очистить трекер: ${err.message}`
+            : "Не удалось очистить трекер."
+        );
+      }
+      return;
+    }
+
     clearHistory();
     setItems([]);
     setSelectedId(null);
@@ -322,7 +535,47 @@ export default function TrackerPage() {
     resetFilters();
   }
 
-  function handleLoadDemo() {
+  async function handleLoadDemo() {
+    setStorageError(null);
+
+    if (isCloud) {
+      try {
+        const existingIds = new Set(items.map((entry) => entry.id));
+        const missingDemoItems = createDemoHistoryItems().filter(
+          (entry) => !existingIds.has(entry.id)
+        );
+
+        for (const entry of missingDemoItems) {
+          await upsertCloudHistoryItem(entry);
+        }
+
+        const telemetryAdded = seedDemoTelemetry();
+        const updated = await loadCloudHistory();
+        setItems(updated);
+        setTelemetry(loadTelemetry());
+        if (
+          (!selectedId || !updated.some((entry) => entry.id === selectedId)) &&
+          updated[0]
+        ) {
+          setSelectedId(updated[0].id);
+        }
+        setBackupMessage(
+          `Добавлено демо-вакансий в облако: ${missingDemoItems.length}` +
+            (missingDemoItems.length === 0 ? " (все уже есть)" : "") +
+            (telemetryAdded > 0
+              ? `, демо-логов телеметрии: ${telemetryAdded}.`
+              : ".")
+        );
+      } catch (err) {
+        setStorageError(
+          err instanceof Error
+            ? `Не удалось загрузить демо-данные в облако: ${err.message}`
+            : "Не удалось загрузить демо-данные в облако."
+        );
+      }
+      return;
+    }
+
     const { imported, telemetryAdded } = loadDemoData();
     const updated = loadHistory();
     setItems(updated);
@@ -363,7 +616,15 @@ export default function TrackerPage() {
   }
 
   function handleExport() {
-    const json = exportHistoryAsJson();
+    const json = JSON.stringify(
+      {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        items,
+      },
+      null,
+      2
+    );
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -377,17 +638,92 @@ export default function TrackerPage() {
   async function handleImport(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
+    setStorageError(null);
+
     try {
       const text = await file.text();
-      const { imported, total } = importHistoryFromJson(text);
-      const updated = loadHistory();
-      setItems(updated);
-      if (!selectedId && updated[0]) {
-        setSelectedId(updated[0].id);
+
+      if (isCloud) {
+        const parsed = JSON.parse(text) as unknown;
+        const incoming = Array.isArray(parsed)
+          ? parsed
+          : parsed &&
+              typeof parsed === "object" &&
+              "items" in parsed &&
+              Array.isArray((parsed as { items: unknown }).items)
+            ? (parsed as { items: unknown[] }).items
+            : null;
+
+        if (!incoming) {
+          throw new Error(
+            "Неверный формат файла: ожидается массив или объект с полем items."
+          );
+        }
+
+        const existingIds = new Set(items.map((item) => item.id));
+        const seenIncomingIds = new Set<string>();
+        let imported = 0;
+
+        for (const entry of incoming) {
+          if (
+            !entry ||
+            typeof entry !== "object" ||
+            !("id" in entry) ||
+            typeof (entry as { id: unknown }).id !== "string" ||
+            !("result" in entry) ||
+            typeof (entry as { result: unknown }).result !== "object" ||
+            !(entry as { result: unknown }).result
+          ) {
+            continue;
+          }
+
+          const raw = entry as Record<string, unknown>;
+          const itemId = raw.id as string;
+          if (!itemId.trim()) continue;
+
+          if (!existingIds.has(itemId) && !seenIncomingIds.has(itemId)) {
+            imported += 1;
+          }
+          seenIncomingIds.add(itemId);
+
+          const normalized: HistoryItem = {
+            id: itemId,
+            createdAt:
+              typeof raw.createdAt === "string"
+                ? raw.createdAt
+                : new Date().toISOString(),
+            vacancyPreview:
+              typeof raw.vacancyPreview === "string" ? raw.vacancyPreview : "",
+            result: raw.result as AnalysisResult,
+            status: normalizeStatus(raw.status),
+            notes: typeof raw.notes === "string" ? raw.notes : "",
+            ...(normalizeLastInterview(raw.lastInterview)
+              ? { lastInterview: normalizeLastInterview(raw.lastInterview) }
+              : {}),
+          };
+
+          await upsertCloudHistoryItem(normalized);
+        }
+
+        const updated = await loadCloudHistory();
+        setItems(updated);
+        if (!selectedId && updated[0]) {
+          setSelectedId(updated[0].id);
+        }
+        setBackupMessage(
+          `Импортировано новых в облако: ${imported}. Всего в базе: ${updated.length}.`
+        );
+      } else {
+        const { imported, total } = importHistoryFromJson(text);
+        const updated = loadHistory();
+        setItems(updated);
+        if (!selectedId && updated[0]) {
+          setSelectedId(updated[0].id);
+        }
+        setBackupMessage(
+          `Импортировано новых: ${imported}. Всего в базе: ${total}.`
+        );
       }
-      setBackupMessage(
-        `Импортировано новых: ${imported}. Всего в базе: ${total}.`
-      );
     } catch (err) {
       setBackupMessage(
         err instanceof Error ? err.message : "Не удалось импортировать файл."
@@ -405,14 +741,17 @@ export default function TrackerPage() {
             Трекер откликов
           </h1>
           <p className="text-sm text-zinc-400">
-            Статусы, заметки, симулятор интервью и метрики работы ИИ
+            Статусы, заметки, симулятор интервью и метрики работы ИИ ·{" "}
+            <span className={isCloud ? "text-emerald-400" : "text-zinc-500"}>
+              {isCloud ? "облако (Supabase)" : "локально (гость)"}
+            </span>
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleLoadDemo}
+            onClick={() => void handleLoadDemo()}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-amber-500/50 hover:text-amber-300"
           >
             Демо-данные
@@ -426,7 +765,7 @@ export default function TrackerPage() {
           {items.length > 0 && (
             <button
               type="button"
-              onClick={handleClear}
+              onClick={() => void handleClear()}
               className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-400 transition hover:border-rose-500/40 hover:text-rose-300"
             >
               Очистить всё
@@ -441,6 +780,12 @@ export default function TrackerPage() {
           </Link>
         </div>
       </div>
+
+      {storageError && (
+        <p className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          {storageError}
+        </p>
+      )}
 
       {/* Мини-аналитика */}
       {items.length > 0 && (
@@ -689,7 +1034,11 @@ export default function TrackerPage() {
         ))}
       </div>
 
-      {items.length === 0 ? (
+      {isStorageLoading ? (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-10 text-center text-sm text-zinc-400">
+          Загрузка трекера...
+        </div>
+      ) : items.length === 0 ? (
         <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 p-10 text-center">
           <p className="text-sm font-medium text-zinc-300">
             В трекере пока пусто
@@ -757,7 +1106,7 @@ export default function TrackerPage() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleDelete(item.id);
+                          void handleDelete(item.id);
                         }}
                         aria-label="Удалить отклик"
                         className="rounded-md p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-rose-300"
@@ -773,7 +1122,7 @@ export default function TrackerPage() {
                       <select
                         value={status}
                         onChange={(e) =>
-                          handleStatusChange(
+                          void handleStatusChange(
                             item.id,
                             e.target.value as ApplicationStatus
                           )
@@ -845,6 +1194,7 @@ export default function TrackerPage() {
               <ResultCard
                 result={selectedItem.result}
                 historyId={selectedItem.id}
+                isCloud={isCloud}
                 onLetterUpdated={handleLetterUpdated}
               />
             ) : (

@@ -30,7 +30,9 @@ const VALID_STATUSES: ApplicationStatus[] = [
 const VALID_ENDPOINTS: TelemetryEndpoint[] = ["analyze", "interview", "letter"];
 
 function isBrowser(): boolean {
-  return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
+  return (
+    typeof window !== "undefined" && typeof window.localStorage !== "undefined"
+  );
 }
 
 function generateId(): string {
@@ -39,14 +41,17 @@ function generateId(): string {
     : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function normalizeStatus(value: unknown): ApplicationStatus {
-  if (typeof value === "string" && VALID_STATUSES.includes(value as ApplicationStatus)) {
+export function normalizeStatus(value: unknown): ApplicationStatus {
+  if (
+    typeof value === "string" &&
+    VALID_STATUSES.includes(value as ApplicationStatus)
+  ) {
     return value as ApplicationStatus;
   }
   return "draft";
 }
 
-function normalizeProfile(value: unknown): UserProfile {
+export function normalizeProfile(value: unknown): UserProfile {
   const obj =
     value && typeof value === "object"
       ? (value as Record<string, unknown>)
@@ -59,7 +64,9 @@ function normalizeProfile(value: unknown): UserProfile {
   };
 }
 
-function normalizeLastInterview(value: unknown): InterviewSummary | undefined {
+export function normalizeLastInterview(
+  value: unknown
+): InterviewSummary | undefined {
   if (!value || typeof value !== "object") return undefined;
   const obj = value as Record<string, unknown>;
   const avg = Number(obj.averageScore);
@@ -489,6 +496,7 @@ export function exportTelemetryAsCsv(): string {
 
   return [header, ...rows].join("\n");
 }
+
 export function updateHistoryCoverLetter(
   id: string,
   coverLetter: string
@@ -508,4 +516,16 @@ export function updateHistoryCoverLetter(
 
   writeHistory(updated);
   return updated;
+}
+
+export function clearLocalUserData(): void {
+  if (!isBrowser()) return;
+
+  try {
+    window.localStorage.removeItem(PROFILE_KEY);
+    window.localStorage.removeItem(PRESETS_KEY);
+    window.localStorage.removeItem(HISTORY_KEY);
+  } catch {
+    // Игнорируем ошибки доступа
+  }
 }

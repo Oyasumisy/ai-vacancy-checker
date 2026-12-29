@@ -96,3 +96,15 @@ export interface InterviewTurnResponse {
   checklist?: string[];
   meta?: AnalysisMeta;
 }
+
+export interface ProfileParseResponse {
+  profile: {
+    fullName: string;
+    skills: string;
+    experience: string;
+    preferences: string;
+  };
+  suggestedPresetName: string;
+  warnings: string[];
+  meta?: AnalysisMeta;
+}

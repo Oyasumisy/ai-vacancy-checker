@@ -2,6 +2,8 @@ const PROD_API_URL = "https://ai-vacancy-checker.vercel.app";
 const LOCAL_API_URL = "http://localhost:3000";
 const MAX_VACANCY_CHARS = 16000;
 const MAX_BODY_BYTES = 58000;
+const MIN_RESUME_CHARS = 30;
+const MAX_RESUME_CHARS = 40000;
 
 const VERDICT_META = {
   apply: { label: "Откликаться", cls: "badge-apply" },
@@ -26,6 +28,7 @@ const state = {
     experience: "",
     preferences: "",
   },
+  parsedResume: null,
 };
 
 function normalizeBaseUrl(raw) {
@@ -34,6 +37,32 @@ function normalizeBaseUrl(raw) {
     return cleaned;
   }
   return cleaned || PROD_API_URL;
+}
+
+function getValidatedApiBaseUrl(statusTargetId) {
+  const apiBaseUrl = normalizeBaseUrl(el("apiBaseUrl").value || state.apiBaseUrl);
+  if (apiBaseUrl !== PROD_API_URL && apiBaseUrl !== LOCAL_API_URL) {
+    setStatus(
+      statusTargetId,
+      `Используй ${PROD_API_URL} или ${LOCAL_API_URL} (иначе нужно добавить домен в host_permissions).`,
+      "error"
+    );
+    return null;
+  }
+  return apiBaseUrl;
+}
+
+function sanitizeSourceUrl(rawUrl) {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 500);
+  } catch {
+    return undefined;
+  }
 }
 
 function setStatus(targetId, text, type = "info") {
@@ -55,6 +84,11 @@ function updateCharCount() {
   el("charCount").textContent = `${len} / ${MAX_VACANCY_CHARS}`;
 }
 
+function updateResumeCharCount() {
+  const len = el("resumeTextInput").value.trim().length;
+  el("resumeCharCount").textContent = `${len} / ${MAX_RESUME_CHARS}`;
+}
+
 function switchTab(tab) {
   const isCheck = tab === "check";
   el("checkView").classList.toggle("hidden", !isCheck);
@@ -63,6 +97,30 @@ function switchTab(tab) {
   el("tabProfileBtn").classList.toggle("active", !isCheck);
   el("tabCheckBtn").setAttribute("aria-selected", String(isCheck));
   el("tabProfileBtn").setAttribute("aria-selected", String(!isCheck));
+}
+
+function toggleImportSection(forceOpen) {
+  const body = el("importBody");
+  const nextOpen =
+    typeof forceOpen === "boolean"
+      ? forceOpen
+      : body.classList.contains("hidden");
+  body.classList.toggle("hidden", !nextOpen);
+  el("toggleImportBtn").setAttribute("aria-expanded", String(nextOpen));
+  el("importChevron").textContent = nextOpen ? "▴" : "▾";
+  if (!nextOpen) {
+    setStatus("resumeParseStatus", "");
+  }
+}
+
+function switchImportTab(tab) {
+  const isPage = tab === "page";
+  el("importPagePanel").classList.toggle("hidden", !isPage);
+  el("importTextPanel").classList.toggle("hidden", isPage);
+  el("importTabPageBtn").classList.toggle("active", isPage);
+  el("importTabTextBtn").classList.toggle("active", !isPage);
+  setStatus("resumeParseStatus", "");
+  clearResumePreview();
 }
 
 function openAppPath(path) {
@@ -327,6 +385,311 @@ function renderResult(data) {
   card.classList.remove("hidden");
 }
 
+function clearResumePreview() {
+  state.parsedResume = null;
+  el("resumePreview").classList.add("hidden");
+  el("resumeMeta").textContent = "";
+  el("resumeWarnings").textContent = "";
+  el("resumeWarnings").classList.add("hidden");
+  el("keepPrefsLabel").classList.add("hidden");
+  el("resumeRoleBadge").classList.add("hidden");
+}
+
+function setPreviewField(elementId, value, fallbackText) {
+  const node = el(elementId);
+  if (value) {
+    node.textContent = value;
+    node.classList.remove("muted");
+  } else {
+    node.textContent = fallbackText;
+    node.classList.add("muted");
+  }
+}
+
+function renderResumePreview(parsed) {
+  state.parsedResume = parsed;
+
+  const badge = el("resumeRoleBadge");
+  if (parsed.suggestedPresetName) {
+    badge.textContent = parsed.suggestedPresetName;
+    badge.classList.remove("hidden");
+  } else {
+    badge.textContent = "";
+    badge.classList.add("hidden");
+  }
+
+  setPreviewField(
+    "previewFullName",
+    parsed.profile.fullName,
+    "не найдено — сохранится текущее"
+  );
+  setPreviewField(
+    "previewSkills",
+    parsed.profile.skills,
+    "не найдено — сохранятся текущие"
+  );
+  setPreviewField(
+    "previewExperience",
+    parsed.profile.experience,
+    "не найден — сохранится текущий"
+  );
+  setPreviewField(
+    "previewPreferences",
+    parsed.profile.preferences,
+    "не указаны — сохранятся текущие"
+  );
+
+  const hasCurrentPrefs = el("profilePreferences").value.trim().length > 0;
+  const showKeepPrefs = hasCurrentPrefs && Boolean(parsed.profile.preferences);
+  el("keepPrefsLabel").classList.toggle("hidden", !showKeepPrefs);
+  el("keepCurrentPrefs").checked = showKeepPrefs;
+
+  const warningsList = el("resumeWarnings");
+  warningsList.textContent = "";
+  if (parsed.warnings.length > 0) {
+    for (const warning of parsed.warnings) {
+      const li = document.createElement("li");
+      li.textContent = warning;
+      warningsList.appendChild(li);
+    }
+    warningsList.classList.remove("hidden");
+  } else {
+    warningsList.classList.add("hidden");
+  }
+
+  el("resumeMeta").textContent = parsed.meta?.model
+    ? `${parsed.meta.model} · ${parsed.meta.durationMs ?? 0} мс`
+    : "";
+
+  const preview = el("resumePreview");
+  preview.classList.remove("hidden");
+  preview.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function sendResumeParseRequest({ text, sourceUrl, busyButton, idleLabel }) {
+  const apiBaseUrl = getValidatedApiBaseUrl("resumeParseStatus");
+  if (!apiBaseUrl) return;
+
+  const cleanText = String(text || "").trim();
+  if (cleanText.length < MIN_RESUME_CHARS) {
+    setStatus(
+      "resumeParseStatus",
+      `Текст резюме слишком короткий (минимум ${MIN_RESUME_CHARS} символов).`,
+      "error"
+    );
+    return;
+  }
+  if (cleanText.length > MAX_RESUME_CHARS) {
+    setStatus(
+      "resumeParseStatus",
+      `Текст длиннее ${MAX_RESUME_CHARS} символов — сократи его.`,
+      "error"
+    );
+    return;
+  }
+
+  clearResumePreview();
+  busyButton.disabled = true;
+  busyButton.textContent = "Разбираем резюме...";
+  setStatus("resumeParseStatus", "Отправляем резюме в Gemini через твой сервер...");
+
+  try {
+    const payload = { mode: "text", text: cleanText };
+    if (sourceUrl) payload.sourceUrl = sourceUrl;
+
+    const response = await fetch(`${apiBaseUrl}/api/profile/parse`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    const raw = await response.text();
+    let data = null;
+    try {
+      data = raw ? JSON.parse(raw) : null;
+    } catch {
+      data = null;
+    }
+
+    if (!response.ok) {
+      if (response.status === 403) {
+        setStatus(
+          "resumeParseStatus",
+          "Сервер отклонил Origin (403). Проверь ALLOWED_EXTENSION_IDS на Vercel.",
+          "error"
+        );
+      } else {
+        const msg =
+          data && typeof data === "object" && typeof data.error === "string"
+            ? data.error
+            : `Ошибка сервера (${response.status}).`;
+        setStatus("resumeParseStatus", msg, "error");
+      }
+      return;
+    }
+
+    if (!data || typeof data !== "object" || !data.profile) {
+      setStatus(
+        "resumeParseStatus",
+        "Сервер вернул неожиданный формат ответа.",
+        "error"
+      );
+      return;
+    }
+
+    const normalized = {
+      profile: {
+        fullName:
+          typeof data.profile.fullName === "string" ? data.profile.fullName : "",
+        skills:
+          typeof data.profile.skills === "string" ? data.profile.skills : "",
+        experience:
+          typeof data.profile.experience === "string"
+            ? data.profile.experience
+            : "",
+        preferences:
+          typeof data.profile.preferences === "string"
+            ? data.profile.preferences
+            : "",
+      },
+      suggestedPresetName:
+        typeof data.suggestedPresetName === "string"
+          ? data.suggestedPresetName
+          : "",
+      warnings: Array.isArray(data.warnings)
+        ? data.warnings.filter((item) => typeof item === "string")
+        : [],
+      meta: data.meta && typeof data.meta === "object" ? data.meta : undefined,
+    };
+
+    setStatus("resumeParseStatus", "");
+    renderResumePreview(normalized);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    setStatus("resumeParseStatus", `Ошибка сети: ${msg}`, "error");
+  } finally {
+    busyButton.disabled = false;
+    busyButton.textContent = idleLabel;
+  }
+}
+
+async function importResumeFromActiveTab() {
+  const btn = el("importFromTabBtn");
+  const sourceInfo = el("resumeSourceInfo");
+  clearResumePreview();
+  sourceInfo.textContent = "";
+
+  try {
+    const [tab] = await chrome.tabs.query({
+      active: true,
+      currentWindow: true,
+    });
+
+    if (!tab?.id || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+      setStatus(
+        "resumeParseStatus",
+        "Нельзя прочитать эту вкладку (поддерживаются только http/https-страницы). Вставь текст вручную.",
+        "error"
+      );
+      return;
+    }
+
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: extractPageText,
+      args: [MAX_RESUME_CHARS],
+    });
+
+    const data = results?.[0]?.result;
+    if (!data?.text) {
+      setStatus(
+        "resumeParseStatus",
+        "Не удалось найти текст резюме на странице — выдели его вручную или вставь на вкладке «Вставить текст».",
+        "error"
+      );
+      return;
+    }
+
+    const sourceLabel =
+      data.source === "selection"
+        ? "Выделенный фрагмент"
+        : data.source === "article"
+          ? "Основной блок страницы"
+          : "Вся страница";
+    const cutLabel = data.truncated ? " (обрезано)" : "";
+    const titlePart = data.pageTitle ? ` · ${data.pageTitle}` : "";
+    sourceInfo.textContent = `${sourceLabel}${cutLabel}${titlePart}`;
+
+    await sendResumeParseRequest({
+      text: data.text,
+      sourceUrl: sanitizeSourceUrl(tab.url),
+      busyButton: btn,
+      idleLabel: "Забрать и разобрать резюме",
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    setStatus(
+      "resumeParseStatus",
+      `Не удалось прочитать вкладку: ${msg}`,
+      "error"
+    );
+  }
+}
+
+async function importResumeFromText() {
+  await sendResumeParseRequest({
+    text: el("resumeTextInput").value,
+    sourceUrl: undefined,
+    busyButton: el("parseResumeTextBtn"),
+    idleLabel: "Разобрать текст",
+  });
+}
+
+async function applyParsedResume() {
+  if (!state.parsedResume) return;
+
+  const extracted = state.parsedResume.profile;
+  const currentFullName = el("profileFullName").value.trim();
+  const currentSkills = el("profileSkills").value.trim();
+  const currentExperience = el("profileExperience").value.trim();
+  const currentPreferences = el("profilePreferences").value.trim();
+  const keepPrefs = el("keepCurrentPrefs").checked;
+
+  const nextProfile = {
+    fullName: extracted.fullName || currentFullName,
+    skills: extracted.skills || currentSkills,
+    experience: extracted.experience || currentExperience,
+    preferences:
+      keepPrefs && currentPreferences
+        ? currentPreferences
+        : extracted.preferences || currentPreferences,
+  };
+
+  el("profileFullName").value = nextProfile.fullName;
+  el("profileSkills").value = nextProfile.skills;
+  el("profileExperience").value = nextProfile.experience;
+  el("profilePreferences").value = nextProfile.preferences;
+
+  state.profile = nextProfile;
+  await chrome.storage.local.set({ [STORAGE_KEYS.profile]: nextProfile });
+
+  const roleHint = state.parsedResume.suggestedPresetName;
+  clearResumePreview();
+  el("resumeTextInput").value = "";
+  updateResumeCharCount();
+  el("resumeSourceInfo").textContent = "";
+  setStatus("resumeParseStatus", "");
+  toggleImportSection(false);
+
+  setStatus(
+    "profileStatus",
+    roleHint
+      ? `Профиль обновлён из резюме (${roleHint}) и сохранён.`
+      : "Профиль обновлён из резюме и сохранён.",
+    "ok"
+  );
+}
+
 async function loadSettings() {
   const saved = await chrome.storage.local.get([
     STORAGE_KEYS.profile,
@@ -360,16 +723,8 @@ async function saveSettings() {
     experience: el("profileExperience").value.trim(),
     preferences: el("profilePreferences").value.trim(),
   };
-  const apiBaseUrl = normalizeBaseUrl(el("apiBaseUrl").value);
-
-  if (apiBaseUrl !== PROD_API_URL && apiBaseUrl !== LOCAL_API_URL) {
-    setStatus(
-      "profileStatus",
-      `Используй ${PROD_API_URL} или ${LOCAL_API_URL} (иначе нужно добавить домен в host_permissions).`,
-      "error"
-    );
-    return;
-  }
+  const apiBaseUrl = getValidatedApiBaseUrl("profileStatus");
+  if (!apiBaseUrl) return;
 
   state.profile = profile;
   state.apiBaseUrl = apiBaseUrl;
@@ -477,6 +832,7 @@ async function init() {
   await loadSettings();
   await grabActiveTabText(true);
   updateCharCount();
+  updateResumeCharCount();
 
   el("tabCheckBtn").addEventListener("click", () => switchTab("check"));
   el("tabProfileBtn").addEventListener("click", () => switchTab("profile"));
@@ -489,6 +845,22 @@ async function init() {
 
   el("analyzeBtn").addEventListener("click", analyzeVacancy);
   el("saveProfileBtn").addEventListener("click", saveSettings);
+
+  el("toggleImportBtn").addEventListener("click", () => toggleImportSection());
+  el("importTabPageBtn").addEventListener("click", () => switchImportTab("page"));
+  el("importTabTextBtn").addEventListener("click", () => switchImportTab("text"));
+  el("importFromTabBtn").addEventListener("click", importResumeFromActiveTab);
+  el("parseResumeTextBtn").addEventListener("click", importResumeFromText);
+  el("resumeTextInput").addEventListener("input", () => {
+    updateResumeCharCount();
+    setStatus("resumeParseStatus", "");
+  });
+  el("applyResumeBtn").addEventListener("click", applyParsedResume);
+  el("cancelResumeBtn").addEventListener("click", () => {
+    clearResumePreview();
+    setStatus("resumeParseStatus", "");
+  });
+  el("openPdfOnSiteBtn").addEventListener("click", () => openAppPath("/check"));
 
   el("useProdUrlBtn").addEventListener("click", () => {
     el("apiBaseUrl").value = PROD_API_URL;

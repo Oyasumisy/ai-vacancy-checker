@@ -89,8 +89,110 @@
 
     <section id="profileView" class="view hidden">
       <p class="hint">
-        Профиль хранится локально в браузере (<code>chrome.storage.local</code>) и отправляется только при нажатии «Проанализировать».
+        Профиль хранится локально в браузере (<code>chrome.storage.local</code>) и отправляется только при анализе или разборе резюме.
       </p>
+
+      <div class="import-card">
+        <button
+          type="button"
+          id="toggleImportBtn"
+          class="import-toggle"
+          aria-expanded="false"
+          aria-controls="importBody"
+        >
+          <span>Импортировать из резюме</span>
+          <span id="importChevron" class="muted">▾</span>
+        </button>
+
+        <div id="importBody" class="import-body hidden">
+          <div class="mini-tabs">
+            <button type="button" id="importTabPageBtn" class="mini-tab active">
+              Со страницы
+            </button>
+            <button type="button" id="importTabTextBtn" class="mini-tab">
+              Вставить текст
+            </button>
+          </div>
+
+          <div id="importPagePanel" class="import-panel">
+            <p class="hint">
+              Открой своё резюме на Work.ua, Robota.ua, Djinni или LinkedIn (либо выдели нужный текст) и нажми кнопку ниже. Контакты не сохраняются.
+            </p>
+            <button type="button" id="importFromTabBtn" class="btn-primary full">
+              Забрать и разобрать резюме
+            </button>
+            <span id="resumeSourceInfo" class="muted truncate"></span>
+          </div>
+
+          <div id="importTextPanel" class="import-panel hidden">
+            <label class="field">
+              <span class="label-row">
+                <span>Текст резюме</span>
+                <span id="resumeCharCount" class="muted">0 / 40000</span>
+              </span>
+              <textarea
+                id="resumeTextInput"
+                rows="4"
+                placeholder="Вставь скопированный текст своего резюме (минимум 30 символов)..."
+              ></textarea>
+            </label>
+            <button type="button" id="parseResumeTextBtn" class="btn-primary full">
+              Разобрать текст
+            </button>
+          </div>
+
+          <div class="import-footer">
+            <button type="button" id="openPdfOnSiteBtn" class="link-btn">
+              Загрузить PDF на сайте ↗
+            </button>
+            <span id="resumeMeta" class="muted"></span>
+          </div>
+
+          <div id="resumeParseStatus" class="status hidden" role="status"></div>
+
+          <div id="resumePreview" class="preview-card hidden">
+            <div class="preview-head">
+              <span>Предпросмотр</span>
+              <span id="resumeRoleBadge" class="badge badge-apply hidden"></span>
+            </div>
+
+            <dl class="preview-list">
+              <div>
+                <dt>Имя</dt>
+                <dd id="previewFullName"></dd>
+              </div>
+              <div>
+                <dt>Навыки</dt>
+                <dd id="previewSkills"></dd>
+              </div>
+              <div>
+                <dt>Опыт</dt>
+                <dd id="previewExperience"></dd>
+              </div>
+              <div>
+                <dt>Пожелания</dt>
+                <dd id="previewPreferences"></dd>
+              </div>
+            </dl>
+
+            <label id="keepPrefsLabel" class="check-row hidden">
+              <input type="checkbox" id="keepCurrentPrefs" checked />
+              <span>Сохранить мои текущие пожелания и ограничения</span>
+            </label>
+
+            <ul id="resumeWarnings" class="warnings-list hidden"></ul>
+
+            <div class="actions">
+              <button type="button" id="applyResumeBtn" class="btn-primary flex-1">
+                Применить и сохранить
+              </button>
+              <button type="button" id="cancelResumeBtn" class="btn-secondary">
+                Отменить
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <label class="field">
         <span>Имя для подписи (опционально)</span>

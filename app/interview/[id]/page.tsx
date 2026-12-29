@@ -11,11 +11,17 @@ import {
   Send,
 } from "lucide-react";
 import {
+  loadCloudHistory,
+  loadCloudProfileState,
+  updateCloudHistoryMeta,
+} from "@/lib/cloudStorage";
+import {
   loadHistory,
   loadProfile,
   recordTelemetry,
   updateHistoryItemMeta,
 } from "@/lib/storage";
+import { useAuthMode } from "@/lib/useAuthMode";
 import type {
   HistoryItem,
   InterviewMessage,
@@ -37,8 +43,10 @@ const REQUEST_TIMEOUT_MS = 25_000;
 function InterviewPageContent() {
   const params = useParams<{ id: string }>();
   const id = params?.id;
+  const { userId, authReady, isCloud } = useAuthMode();
 
   const [item, setItem] = useState<HistoryItem | null>(null);
+  const [isHydrating, setIsHydrating] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [profile, setProfile] = useState<UserProfile>(EMPTY_PROFILE);
   const [messages, setMessages] = useState<InterviewMessage[]>([]);
@@ -50,13 +58,20 @@ function InterviewPageContent() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const startedForId = useRef<string | null>(null);
+  const startedForKey = useRef<string | null>(null);
   const activeControllerRef = useRef<AbortController | null>(null);
+  const activeUserIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeUserIdRef.current = userId;
+  }, [userId]);
 
   async function requestTurn(
     targetItem: HistoryItem,
     targetProfile: UserProfile,
-    conversation: InterviewMessage[]
+    conversation: InterviewMessage[],
+    saveToCloud: boolean,
+    targetUserId: string | null
   ) {
     if (activeControllerRef.current) {
       activeControllerRef.current.abort();
@@ -161,14 +176,35 @@ function InterviewPageContent() {
           ...(dynamicChecklist ? { checklist: dynamicChecklist } : {}),
         };
 
-        const updatedHistory = updateHistoryItemMeta(targetItem.id, {
-          lastInterview: summary,
-        });
-        const updatedItem = updatedHistory.find(
-          (entry) => entry.id === targetItem.id
-        );
-        if (updatedItem) {
-          setItem(updatedItem);
+        if (saveToCloud) {
+          try {
+            await updateCloudHistoryMeta(targetItem.id, {
+              lastInterview: summary,
+            });
+            if (activeUserIdRef.current === targetUserId) {
+              setItem((prev) =>
+                prev && prev.id === targetItem.id
+                  ? { ...prev, lastInterview: summary }
+                  : prev
+              );
+            }
+          } catch (saveErr) {
+            setError(
+              saveErr instanceof Error
+                ? `Итог интервью готов, но не удалось сохранить в облако: ${saveErr.message}`
+                : "Итог интервью готов, но не удалось сохранить в облако."
+            );
+          }
+        } else {
+          const updatedHistory = updateHistoryItemMeta(targetItem.id, {
+            lastInterview: summary,
+          });
+          const updatedItem = updatedHistory.find(
+            (entry) => entry.id === targetItem.id
+          );
+          if (updatedItem) {
+            setItem(updatedItem);
+          }
         }
       }
 
@@ -199,7 +235,7 @@ function InterviewPageContent() {
       });
 
       if (conversation.length === 0) {
-        startedForId.current = null;
+        startedForKey.current = null;
       }
 
       if (didTimeout) {
@@ -221,36 +257,82 @@ function InterviewPageContent() {
   }
 
   useEffect(() => {
-    if (!id) return;
-    const found = loadHistory().find((entry) => entry.id === id) ?? null;
-    const savedProfile = loadProfile() ?? EMPTY_PROFILE;
+    if (!id || !authReady) return;
 
-    if (!found) {
-      setItem(null);
-      setNotFound(true);
-      return;
+    let active = true;
+    const capturedUserId = userId;
+    const capturedIsCloud = isCloud;
+    const sessionKey = `${capturedUserId ?? "guest"}:${id}`;
+
+    async function hydrateAndStart() {
+      setIsHydrating(true);
+      setError(null);
+
+      let found: HistoryItem | null = null;
+      let savedProfile: UserProfile = EMPTY_PROFILE;
+
+      try {
+        if (capturedIsCloud) {
+          const [cloudHistory, cloudProfileState] = await Promise.all([
+            loadCloudHistory(),
+            loadCloudProfileState(),
+          ]);
+          found = cloudHistory.find((entry) => entry.id === id) ?? null;
+          savedProfile = cloudProfileState.profile ?? EMPTY_PROFILE;
+        } else {
+          found = loadHistory().find((entry) => entry.id === id) ?? null;
+          savedProfile = loadProfile() ?? EMPTY_PROFILE;
+        }
+      } catch (err) {
+        if (!active || activeUserIdRef.current !== capturedUserId) return;
+        setIsHydrating(false);
+        setError(
+          err instanceof Error
+            ? `Не удалось загрузить вакансию из облака: ${err.message}`
+            : "Не удалось загрузить вакансию из облака."
+        );
+        return;
+      }
+
+      if (!active || activeUserIdRef.current !== capturedUserId) return;
+      setIsHydrating(false);
+
+      if (!found) {
+        setItem(null);
+        setNotFound(true);
+        return;
+      }
+
+      setNotFound(false);
+      setItem(found);
+      setProfile(savedProfile);
+      setMessages([]);
+      setLatestFeedback(null);
+      setScoreHint(null);
+      setIsFinished(false);
+      setChecklist(null);
+      setError(null);
+
+      if (startedForKey.current !== sessionKey) {
+        startedForKey.current = sessionKey;
+        void requestTurn(
+          found,
+          savedProfile,
+          [],
+          capturedIsCloud,
+          capturedUserId
+        );
+      }
     }
 
-    setNotFound(false);
-    setItem(found);
-    setProfile(savedProfile);
-    setMessages([]);
-    setLatestFeedback(null);
-    setScoreHint(null);
-    setIsFinished(false);
-    setChecklist(null);
-    setError(null);
-
-    if (startedForId.current !== found.id) {
-      startedForId.current = found.id;
-      void requestTurn(found, savedProfile, []);
-    }
+    void hydrateAndStart();
 
     return () => {
+      active = false;
       activeControllerRef.current?.abort();
-      startedForId.current = null;
+      startedForKey.current = null;
     };
-  }, [id]);
+  }, [id, authReady, isCloud, userId]);
 
   async function handleSendAnswer() {
     if (!item || !answer.trim() || isLoading || isFinished) return;
@@ -261,27 +343,27 @@ function InterviewPageContent() {
     ];
     setMessages(nextConversation);
     setAnswer("");
-    await requestTurn(item, profile, nextConversation);
+    await requestTurn(item, profile, nextConversation, isCloud, userId);
   }
 
   function handleRetry() {
     if (!item || isLoading) return;
     if (messages.length === 0) {
-      startedForId.current = item.id;
+      startedForKey.current = `${userId ?? "guest"}:${item.id}`;
     }
-    void requestTurn(item, profile, messages);
+    void requestTurn(item, profile, messages, isCloud, userId);
   }
 
   function handleReset() {
     if (!item) return;
-    startedForId.current = item.id;
+    startedForKey.current = `${userId ?? "guest"}:${item.id}`;
     setMessages([]);
     setLatestFeedback(null);
     setScoreHint(null);
     setIsFinished(false);
     setChecklist(null);
     setError(null);
-    void requestTurn(item, profile, []);
+    void requestTurn(item, profile, [], isCloud, userId);
   }
 
   const evaluatedScores = messages
@@ -303,6 +385,14 @@ function InterviewPageContent() {
   const finalChecklist =
     checklist !== null ? checklist : (item?.result.gaps ?? []);
 
+  if (isHydrating) {
+    return (
+      <main className="mx-auto max-w-5xl px-4 py-8 text-sm text-zinc-400">
+        Загрузка вакансии и профиля...
+      </main>
+    );
+  }
+
   if (notFound) {
     return (
       <main className="mx-auto max-w-4xl px-4 py-12">
@@ -311,7 +401,8 @@ function InterviewPageContent() {
             Разбор вакансии не найден
           </p>
           <p className="mt-1 text-sm text-zinc-400">
-            Возможно, запись удалили из истории.
+            Возможно, запись удалили из истории или она принадлежит другому
+            аккаунту.
           </p>
           <Link
             href="/tracker"
@@ -520,7 +611,8 @@ function InterviewPageContent() {
                     </ul>
                   ) : (
                     <p className="mt-2 text-xs text-emerald-300">
-                      Критичных незакрытых пробелов по итогам диалога не осталось.
+                      Критичных незакрытых пробелов по итогам диалога не
+                      осталось.
                     </p>
                   )}
                 </div>

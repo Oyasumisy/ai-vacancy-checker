@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { Navbar } from "@/components/Navbar";
+import { CloudSyncBanner } from "@/components/CloudSyncBanner";
 import "./globals.css";
 import { Suspense } from "react";
 
@@ -32,6 +33,7 @@ export default function RootLayout({
       >
         <Suspense>
           <Navbar />
+          <CloudSyncBanner />
           {children}
         </Suspense>
       </body>

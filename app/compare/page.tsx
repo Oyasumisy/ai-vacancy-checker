@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -15,8 +15,14 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
-import { loadDemoData } from "@/lib/demoData";
+import { loadCloudHistory, upsertCloudHistoryItem } from "@/lib/cloudStorage";
+import {
+  createDemoHistoryItems,
+  loadDemoData,
+  seedDemoTelemetry,
+} from "@/lib/demoData";
 import { loadHistory } from "@/lib/storage";
+import { useAuthMode } from "@/lib/useAuthMode";
 import type {
   AnalysisResult,
   ApplicationStatus,
@@ -115,16 +121,64 @@ function normalizeGapKey(text: string): string {
 }
 
 export default function ComparePage() {
+  const { userId, authReady, isCloud, syncVersion } = useAuthMode();
+
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [isStorageLoading, setIsStorageLoading] = useState(true);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [copiedMd, setCopiedMd] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const activeUserIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const loaded = loadHistory();
-    setItems(loaded);
-    setSelectedIds(loaded.slice(0, MAX_SELECTED).map((item) => item.id));
-  }, []);
+    activeUserIdRef.current = userId;
+  }, [userId]);
+
+  useEffect(() => {
+    if (!authReady) return;
+
+    let active = true;
+    const capturedUserId = userId;
+
+    async function hydrate() {
+      setStorageError(null);
+
+      if (!isCloud) {
+        const loaded = loadHistory();
+        if (!active) return;
+        setItems(loaded);
+        setSelectedIds(loaded.slice(0, MAX_SELECTED).map((item) => item.id));
+        setIsStorageLoading(false);
+        return;
+      }
+
+      setIsStorageLoading(true);
+      try {
+        const loaded = await loadCloudHistory();
+        if (!active || activeUserIdRef.current !== capturedUserId) return;
+        setItems(loaded);
+        setSelectedIds(loaded.slice(0, MAX_SELECTED).map((item) => item.id));
+      } catch (err) {
+        if (!active || activeUserIdRef.current !== capturedUserId) return;
+        setStorageError(
+          err instanceof Error
+            ? `Не удалось загрузить вакансии из облака: ${err.message}`
+            : "Не удалось загрузить вакансии из облака."
+        );
+      } finally {
+        if (active && activeUserIdRef.current === capturedUserId) {
+          setIsStorageLoading(false);
+        }
+      }
+    }
+
+    void hydrate();
+
+    return () => {
+      active = false;
+    };
+  }, [authReady, isCloud, userId, syncVersion]);
 
   const selectedItems = useMemo(
     () =>
@@ -218,14 +272,50 @@ export default function ComparePage() {
     });
   }
 
-  function handleLoadDemo() {
+  async function handleLoadDemo() {
+    setStorageError(null);
+
+    if (isCloud) {
+      try {
+        const existingIds = new Set(items.map((entry) => entry.id));
+        const missingDemoItems = createDemoHistoryItems().filter(
+          (entry) => !existingIds.has(entry.id)
+        );
+
+        for (const entry of missingDemoItems) {
+          await upsertCloudHistoryItem(entry);
+        }
+
+        const telemetryAdded = seedDemoTelemetry();
+        const updated = await loadCloudHistory();
+        setItems(updated);
+        setSelectedIds(updated.slice(0, MAX_SELECTED).map((item) => item.id));
+        setNotice(
+          `Добавлено демо-вакансий в облако: ${missingDemoItems.length}` +
+            (missingDemoItems.length === 0 ? " (все уже есть)" : "") +
+            (telemetryAdded > 0
+              ? `, демо-логов телеметрии: ${telemetryAdded}.`
+              : ".")
+        );
+      } catch (err) {
+        setStorageError(
+          err instanceof Error
+            ? `Не удалось загрузить демо-данные в облако: ${err.message}`
+            : "Не удалось загрузить демо-данные в облако."
+        );
+      }
+      return;
+    }
+
     const { imported, telemetryAdded } = loadDemoData();
     const updated = loadHistory();
     setItems(updated);
     setSelectedIds(updated.slice(0, MAX_SELECTED).map((item) => item.id));
     setNotice(
       `Загружено демо-вакансий: ${imported}` +
-        (telemetryAdded > 0 ? `, демо-логов телеметрии: ${telemetryAdded}.` : ".")
+        (telemetryAdded > 0
+          ? `, демо-логов телеметрии: ${telemetryAdded}.`
+          : ".")
     );
   }
 
@@ -329,7 +419,7 @@ export default function ComparePage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleLoadDemo}
+            onClick={() => void handleLoadDemo()}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-amber-500/50 hover:text-amber-300"
           >
             Демо-данные
@@ -357,13 +447,23 @@ export default function ComparePage() {
         </div>
       </div>
 
+      {storageError && (
+        <p className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          {storageError}
+        </p>
+      )}
+
       {notice && (
         <p className="mb-4 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
           {notice}
         </p>
       )}
 
-      {items.length < 2 ? (
+      {isStorageLoading ? (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-10 text-center text-sm text-zinc-400">
+          Загрузка вакансий для сравнения...
+        </div>
+      ) : items.length < 2 ? (
         <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 p-10 text-center">
           <p className="text-sm font-medium text-zinc-200">
             Для сравнения нужно минимум 2 сохранённые вакансии
@@ -374,7 +474,7 @@ export default function ComparePage() {
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
-              onClick={handleLoadDemo}
+              onClick={() => void handleLoadDemo()}
               className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/20"
             >
               Загрузить демо-данные
@@ -407,7 +507,8 @@ export default function ComparePage() {
             <div className="flex flex-wrap gap-2">
               {items.map((item) => {
                 const isSelected = selectedIds.includes(item.id);
-                const disabled = !isSelected && selectedIds.length >= MAX_SELECTED;
+                const disabled =
+                  !isSelected && selectedIds.length >= MAX_SELECTED;
                 const score = resolveScore(item.result);
 
                 return (
@@ -436,7 +537,8 @@ export default function ComparePage() {
 
           {selectedItems.length < 2 ? (
             <div className="rounded-xl border border-dashed border-zinc-800 p-8 text-center text-xs text-zinc-400">
-              Отметь ещё минимум одну вакансию сверху, чтобы построить таблицу сравнения.
+              Отметь ещё минимум одну вакансию сверху, чтобы построить таблицу
+              сравнения.
             </div>
           ) : (
             <>
@@ -528,7 +630,8 @@ export default function ComparePage() {
                         Вердикт
                       </td>
                       {selectedItems.map((item) => {
-                        const verdict = VERDICT_META[resolveVerdict(item.result.verdict)];
+                        const verdict =
+                          VERDICT_META[resolveVerdict(item.result.verdict)];
                         const VerdictIcon = verdict.Icon;
                         return (
                           <td key={item.id} className="px-4 py-3">

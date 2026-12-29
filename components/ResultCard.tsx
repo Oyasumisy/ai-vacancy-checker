@@ -17,6 +17,10 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  loadCloudProfileState,
+  updateCloudHistoryCoverLetter,
+} from "@/lib/cloudStorage";
+import {
   loadProfile,
   recordTelemetry,
   updateHistoryCoverLetter,
@@ -26,6 +30,7 @@ import type {
   AnalysisResult,
   LetterFormat,
   LetterLanguage,
+  UserProfile,
 } from "@/types/vacancy";
 
 type LetterTone = "professional" | "friendly" | "concise";
@@ -34,6 +39,8 @@ interface ResultCardProps {
   result: AnalysisResult;
   meta?: Partial<AnalysisMeta> | null;
   historyId?: string | null;
+  profile?: UserProfile | null;
+  isCloud?: boolean;
   onLetterUpdated?: (coverLetter: string, historyId?: string | null) => void;
 }
 
@@ -82,7 +89,7 @@ function resolveFitScore(result: AnalysisResult): number {
     candidate.fitScore !== ""
       ? candidate.fitScore
       : candidate.matchPercent;
-      
+
   if (typeof raw === "number" && Number.isFinite(raw)) {
     return Math.max(0, Math.min(100, Math.round(raw)));
   }
@@ -102,6 +109,8 @@ export function ResultCard({
   result,
   meta,
   historyId,
+  profile,
+  isCloud = false,
   onLetterUpdated,
 }: ResultCardProps) {
   const [copiedLetter, setCopiedLetter] = useState(false);
@@ -202,34 +211,50 @@ export function ResultCard({
   }
 
   async function handleRegenerateLetter() {
-    const profile = loadProfile();
-    if (!profile || profile.skills.trim().length < 2) {
-      setLetterError(
-        "Сначала заполни навыки в профиле на странице «Анализатор» (/check)."
-      );
-      return;
-    }
-
     if (letterControllerRef.current) {
       letterControllerRef.current.abort();
     }
 
+    const activeCloud = Boolean(isCloud);
     const targetHistoryId = historyId;
     const controller = new AbortController();
     letterControllerRef.current = controller;
     let didTimeout = false;
+    let fetchStarted = false;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
     const reqStart = Date.now();
     let httpStatus: number | null = null;
-
-    const timeoutId = setTimeout(() => {
-      didTimeout = true;
-      controller.abort();
-    }, LETTER_TIMEOUT_MS);
 
     setIsRegenerating(true);
     setLetterError(null);
 
     try {
+      let activeProfile: UserProfile | null =
+        profile !== undefined ? profile : null;
+
+      if (profile === undefined) {
+        if (activeCloud) {
+          const cloudState = await loadCloudProfileState();
+          if (controller.signal.aborted) return;
+          activeProfile = cloudState.profile;
+        } else {
+          activeProfile = loadProfile();
+        }
+      }
+
+      if (!activeProfile || activeProfile.skills.trim().length < 2) {
+        setLetterError(
+          "Сначала заполни навыки в профиле на странице «Анализатор» (/check)."
+        );
+        return;
+      }
+
+      timeoutId = setTimeout(() => {
+        didTimeout = true;
+        controller.abort();
+      }, LETTER_TIMEOUT_MS);
+
+      fetchStarted = true;
       const res = await fetch("/api/letter", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -239,7 +264,7 @@ export function ResultCard({
           companyName: result.companyName?.trim() || "Компания",
           strengths,
           gaps,
-          profile,
+          profile: activeProfile,
           letterSettings: {
             language: letterLang,
             format: letterFormat,
@@ -286,29 +311,44 @@ export function ResultCard({
         });
       }
 
-      if (targetHistoryId) {
-        updateHistoryCoverLetter(targetHistoryId, payload.coverLetter);
+      if (activeCloud) {
+        if (onLetterUpdated) {
+          onLetterUpdated(payload.coverLetter, targetHistoryId);
+        } else if (targetHistoryId) {
+          await updateCloudHistoryCoverLetter(
+            targetHistoryId,
+            payload.coverLetter
+          );
+        }
+      } else {
+        if (targetHistoryId) {
+          updateHistoryCoverLetter(targetHistoryId, payload.coverLetter);
+        }
+        onLetterUpdated?.(payload.coverLetter, targetHistoryId);
       }
-      onLetterUpdated?.(payload.coverLetter, targetHistoryId);
     } catch (err) {
       if (controller.signal.aborted && !didTimeout) {
         return;
       }
 
-      recordTelemetry({
-        endpoint: "letter",
-        model: "unknown",
-        durationMs: Date.now() - reqStart,
-        ok: false,
-        errorCode: didTimeout
-          ? "TIMEOUT"
-          : httpStatus !== null
-            ? String(httpStatus)
-            : "CLIENT",
-      });
+      if (fetchStarted) {
+        recordTelemetry({
+          endpoint: "letter",
+          model: "unknown",
+          durationMs: Date.now() - reqStart,
+          ok: false,
+          errorCode: didTimeout
+            ? "TIMEOUT"
+            : httpStatus !== null
+              ? String(httpStatus)
+              : "CLIENT",
+        });
+      }
 
       if (didTimeout) {
-        setLetterError("Генерация заняла слишком много времени (таймаут 25 сек).");
+        setLetterError(
+          "Генерация заняла слишком много времени (таймаут 25 сек)."
+        );
       } else {
         setLetterError(
           err instanceof Error
@@ -317,7 +357,7 @@ export function ResultCard({
         );
       }
     } finally {
-      clearTimeout(timeoutId);
+      if (timeoutId) clearTimeout(timeoutId);
       if (letterControllerRef.current === controller) {
         letterControllerRef.current = null;
         setIsRegenerating(false);

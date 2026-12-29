@@ -16,7 +16,7 @@ create table if not exists public.vacancies (
   title text,
   company text,
   url text,
-  status text not null default 'saved',
+  status text not null default 'draft',
   score integer check (score is null or (score >= 0 and score <= 100)),
   raw_text text,
   analysis jsonb not null default '{}'::jsonb,
@@ -121,6 +121,7 @@ on conflict (id) do nothing;
 alter table public.profiles enable row level security;
 alter table public.vacancies enable row level security;
 alter table public.interview_sessions enable row level security;
+alter table public.vacancies alter column status set default 'draft';
 
 -- Права на таблицы (гостям закрыто)
 revoke all on table public.profiles from anon, authenticated;

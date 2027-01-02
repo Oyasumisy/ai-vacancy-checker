@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
-import { GoogleGenAI } from "@google/genai";
 import { guardApiRequest, handleOptions } from "@/lib/apiSecurity";
+import {
+  callGeminiJson,
+  formatGeminiError,
+  parseGeminiJsonObject,
+  type GeminiPart,
+} from "@/lib/gemini";
 import {
   PROFILE_PARSE_MAX_PDF_BYTES,
   parsedProfileResultSchema,
@@ -8,58 +13,7 @@ import {
 } from "@/lib/schema";
 import type { ProfileParseResponse } from "@/types/vacancy";
 
-
-const MODEL_FALLBACK_CHAIN = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
-  "gemini-4-hydrogen",
-] as const;
-
 const MAX_BODY_BYTES = 4_300_000;
-
-type GeminiPart =
-  | { text: string }
-  | { inlineData: { mimeType: "application/pdf"; data: string } };
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function isRetryableError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? "");
-  return (
-    msg.includes("503") ||
-    msg.includes("429") ||
-    msg.includes("UNAVAILABLE") ||
-    msg.includes("RESOURCE_EXHAUSTED") ||
-    msg.includes("high demand") ||
-    msg.includes("overloaded")
-  );
-}
-
-function formatError(err: unknown): { message: string; status: number } {
-  const raw = err instanceof Error ? err.message : String(err ?? "");
-  if (
-    raw.includes("503") ||
-    raw.includes("UNAVAILABLE") ||
-    raw.includes("high demand") ||
-    raw.includes("overloaded")
-  ) {
-    return {
-      message:
-        "Модели Gemini сейчас перегружены (503). Подожди пару секунд и попробуй снова.",
-      status: 503,
-    };
-  }
-  if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
-    return {
-      message: "Превышен лимит запросов к Gemini (429). Повтори попытку позже.",
-      status: 429,
-    };
-  }
-  return {
-    message: raw || "Ошибка разбора резюме.",
-    status: 500,
-  };
-}
 
 function toSingleLine(value: unknown, maxLen: number): string {
   if (typeof value !== "string") return "";
@@ -231,80 +185,32 @@ export async function POST(req: Request) {
       });
     }
 
-    const ai = new GoogleGenAI({ apiKey });
+    const gemini = await callGeminiJson({
+      apiKey,
+      contents: [{ role: "user", parts }],
+      startedAt,
+    });
 
-    let usedModel: string | null = null;
-    let rawText = "";
-    let lastError: unknown = null;
-    let totalAttempts = 0;
-
-    for (const model of MODEL_FALLBACK_CHAIN) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        totalAttempts += 1;
-        try {
-          const response = await ai.models.generateContent({
-            model,
-            contents: [{ role: "user", parts }],
-            config: {
-              responseMimeType: "application/json",
-            },
-          });
-
-          const blockReason = response.promptFeedback?.blockReason;
-          const finishReason = response.candidates?.[0]?.finishReason;
-          if (blockReason || finishReason === "SAFETY") {
-            return NextResponse.json(
-              {
-                error:
-                  "Запрос заблокирован фильтром безопасности Gemini. Попробуй вставить только текст резюме.",
-                code: "SAFETY",
-              },
-              { status: 422, headers }
-            );
-          }
-
-          const text = response.text?.trim() ?? "";
-          if (text) {
-            rawText = text;
-            usedModel = model;
-            break;
-          }
-        } catch (err) {
-          lastError = err;
-          if (isRetryableError(err) && attempt === 0) {
-            await sleep(600);
-            continue;
-          }
-          break;
-        }
-      }
-      if (usedModel) break;
+    if (!gemini.ok) {
+      return NextResponse.json(
+        {
+          error:
+            "Запрос заблокирован фильтром безопасности Gemini. Попробуй вставить только текст резюме.",
+          code: "SAFETY",
+        },
+        { status: 422, headers }
+      );
     }
 
-    if (!usedModel || !rawText) {
-      throw lastError ?? new Error("Все модели Gemini временно недоступны.");
-    }
-
-    const cleanedJson = rawText
-      .replace(/^```(?:json)?\s*/i, "")
-      .replace(/\s*```$/i, "")
-      .trim();
-
-    let jsonData: unknown;
-    try {
-      jsonData = JSON.parse(cleanedJson);
-    } catch {
+    const parsedJson = parseGeminiJsonObject(gemini.text);
+    if (!parsedJson.ok) {
       return NextResponse.json(
         { error: "Модель вернула невалидный JSON при разборе резюме." },
         { status: 502, headers }
       );
     }
 
-    const rawObj =
-      jsonData && typeof jsonData === "object"
-        ? (jsonData as Record<string, unknown>)
-        : {};
-
+    const rawObj = parsedJson.data;
     const normalizedPayload = {
       fullName: toSingleLine(rawObj.fullName, 120),
       skills: toSingleLine(rawObj.skills, 1200),
@@ -348,17 +254,12 @@ export async function POST(req: Request) {
       },
       suggestedPresetName: validated.data.suggestedPresetName,
       warnings: validated.data.warnings,
-      meta: {
-        model: usedModel,
-        durationMs: Date.now() - startedAt,
-        attempts: totalAttempts,
-        fallbackUsed: usedModel !== MODEL_FALLBACK_CHAIN[0],
-      },
+      meta: gemini.meta,
     };
 
     return NextResponse.json(payload, { status: 200, headers });
   } catch (error) {
-    const formatted = formatError(error);
+    const formatted = formatGeminiError(error, "Ошибка разбора резюме.");
     return NextResponse.json(
       { error: formatted.message },
       { status: formatted.status, headers }

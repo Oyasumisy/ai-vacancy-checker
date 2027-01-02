@@ -1,14 +1,13 @@
 import { NextResponse } from "next/server";
-import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { guardApiRequest, handleOptions } from "@/lib/apiSecurity";
+import {
+  callGeminiJson,
+  clampScore,
+  formatGeminiError,
+  parseGeminiJsonObject,
+} from "@/lib/gemini";
 import { interviewRequestSchema } from "@/lib/schema";
-
-const MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
-  "gemini-4-hydrogen",
-] as const;
 
 const MAX_ANSWERS = 5;
 
@@ -19,52 +18,6 @@ const interviewOutputSchema = z.object({
   isFinished: z.boolean(),
   checklist: z.array(z.string()).default([]),
 });
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function isRetryableError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? "");
-  return (
-    msg.includes("503") ||
-    msg.includes("429") ||
-    msg.includes("UNAVAILABLE") ||
-    msg.includes("RESOURCE_EXHAUSTED") ||
-    msg.includes("high demand") ||
-    msg.includes("overloaded")
-  );
-}
-
-function formatInterviewError(err: unknown): {
-  message: string;
-  status: number;
-} {
-  const raw = err instanceof Error ? err.message : String(err ?? "");
-  if (
-    raw.includes("503") ||
-    raw.includes("UNAVAILABLE") ||
-    raw.includes("high demand") ||
-    raw.includes("overloaded")
-  ) {
-    return {
-      message:
-        "Модели Gemini сейчас перегружены (503). Подожди пару секунд и отправь ответ ещё раз.",
-      status: 503,
-    };
-  }
-
-  if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
-    return {
-      message:
-        "Превышен лимит запросов к Gemini (429). Повтори попытку чуть позже.",
-      status: 429,
-    };
-  }
-
-  return {
-    message: raw || "Ошибка симулятора собеседования.",
-    status: 500,
-  };
-}
 
 function toStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -195,101 +148,44 @@ ${stageInstruction}
 }
 `.trim();
 
-    const ai = new GoogleGenAI({ apiKey });
-    let usedModel: string | null = null;
-    let rawText = "";
-    let lastError: unknown = null;
-    let totalAttempts = 0;
+    const gemini = await callGeminiJson({
+      apiKey,
+      contents: prompt,
+      startedAt,
+    });
 
-    for (const model of MODELS) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        totalAttempts += 1;
-        try {
-          const response = await ai.models.generateContent({
-            model,
-            contents: prompt,
-            config: { responseMimeType: "application/json" },
-          });
-
-          const blockReason = response.promptFeedback?.blockReason;
-          const finishReason = response.candidates?.[0]?.finishReason;
-          if (blockReason || finishReason === "SAFETY") {
-            return NextResponse.json(
-              {
-                feedback:
-                  "Ответ не засчитан: сработал фильтр безопасности или обнаружена ненормативная лексика. На реальном собеседовании это сразу отказ — попробуй ответить по делу и в деловом тоне.",
-                scoreHint: 0,
-                nextQuestion: shouldFinishNow
-                  ? "Интервью завершено. На реальном собеседовании важно сохранять корректный и предметный стиль общения."
-                  : "Давай вернёмся к вопросу: опиши свой опыт или подход по сути, без грубости.",
-                isFinished: shouldFinishNow,
-                checklist: shouldFinishNow
-                  ? [
-                      "Держать деловой стиль общения и давать аргументированные ответы по сути",
-                    ]
-                  : [],
-                meta: {
-                  model,
-                  durationMs: Date.now() - startedAt,
-                  attempts: totalAttempts,
-                  fallbackUsed: model !== MODELS[0],
-                },
-              },
-              { status: 200, headers }
-            );
-          }
-
-          const text = response.text?.trim() ?? "";
-          if (text) {
-            rawText = text;
-            usedModel = model;
-            break;
-          }
-        } catch (err) {
-          lastError = err;
-          if (isRetryableError(err) && attempt === 0) {
-            await sleep(600);
-            continue;
-          }
-          break;
-        }
-      }
-      if (usedModel) break;
+    if (!gemini.ok) {
+      return NextResponse.json(
+        {
+          feedback:
+            "Ответ не засчитан: сработал фильтр безопасности или обнаружена ненормативная лексика. На реальном собеседовании это сразу отказ — попробуй ответить по делу и в деловом тоне.",
+          scoreHint: 0,
+          nextQuestion: shouldFinishNow
+            ? "Интервью завершено. На реальном собеседовании важно сохранять корректный и предметный стиль общения."
+            : "Давай вернёмся к вопросу: опиши свой опыт или подход по сути, без грубости.",
+          isFinished: shouldFinishNow,
+          checklist: shouldFinishNow
+            ? [
+                "Держать деловой стиль общения и давать аргументированные ответы по сути",
+              ]
+            : [],
+          meta: gemini.meta,
+        },
+        { status: 200, headers }
+      );
     }
 
-    if (!usedModel || !rawText) {
-      throw lastError ?? new Error("Все модели Gemini временно недоступны.");
-    }
-
-    const cleanedJson = rawText
-      .replace(/^```(?:json)?\s*/i, "")
-      .replace(/\s*```$/i, "")
-      .trim();
-
-    let jsonData: unknown;
-    try {
-      jsonData = JSON.parse(cleanedJson);
-    } catch {
+    const parsedJson = parseGeminiJsonObject(gemini.text);
+    if (!parsedJson.ok) {
       return NextResponse.json(
         { error: "Модель вернула невалидный JSON при генерации вопроса." },
         { status: 502, headers }
       );
     }
 
-    const rawObj =
-      jsonData && typeof jsonData === "object"
-        ? (jsonData as Record<string, unknown>)
-        : {};
-
-    const parsedScore = Number(
-      String(rawObj.scoreHint ?? 0).replace(/[^\d.]/g, "")
-    );
+    const rawObj = parsedJson.data;
     const normalizedScore =
-      candidateTurns === 0
-        ? 0
-        : Number.isFinite(parsedScore)
-          ? Math.max(0, Math.min(100, Math.round(parsedScore)))
-          : 0;
+      candidateTurns === 0 ? 0 : clampScore(rawObj.scoreHint ?? 0);
 
     const normalizedPayload = {
       feedback:
@@ -323,17 +219,21 @@ ${stageInstruction}
     return NextResponse.json(
       {
         ...validated.data,
-        meta: {
-          model: usedModel,
-          durationMs: Date.now() - startedAt,
-          attempts: totalAttempts,
-          fallbackUsed: usedModel !== MODELS[0],
-        },
+        meta: gemini.meta,
       },
       { status: 200, headers }
     );
   } catch (error) {
-    const formatted = formatInterviewError(error);
+    const formatted = formatGeminiError(
+      error,
+      "Ошибка симулятора собеседования.",
+      {
+        overloadedMessage:
+          "Модели Gemini сейчас перегружены (503). Подожди пару секунд и отправь ответ ещё раз.",
+        rateLimitMessage:
+          "Превышен лимит запросов к Gemini (429). Повтори попытку чуть позже.",
+      }
+    );
     return NextResponse.json(
       { error: formatted.message },
       { status: formatted.status, headers }

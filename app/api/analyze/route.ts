@@ -1,53 +1,12 @@
 import { NextResponse } from "next/server";
-import { GoogleGenAI } from "@google/genai";
 import { guardApiRequest, handleOptions } from "@/lib/apiSecurity";
+import {
+  callGeminiJson,
+  clampScore,
+  formatGeminiError,
+  parseGeminiJsonObject,
+} from "@/lib/gemini";
 import { analyzeRequestSchema, analysisResultSchema } from "@/lib/schema";
-
-const MODEL_FALLBACK_CHAIN = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
-  "gemini-4-hydrogen",
-] as const;
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function isRetryableError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? "");
-  return (
-    msg.includes("503") ||
-    msg.includes("429") ||
-    msg.includes("UNAVAILABLE") ||
-    msg.includes("RESOURCE_EXHAUSTED") ||
-    msg.includes("high demand") ||
-    msg.includes("overloaded")
-  );
-}
-
-function formatError(err: unknown): { message: string; status: number } {
-  const raw = err instanceof Error ? err.message : String(err ?? "");
-  if (
-    raw.includes("503") ||
-    raw.includes("UNAVAILABLE") ||
-    raw.includes("high demand") ||
-    raw.includes("overloaded")
-  ) {
-    return {
-      message:
-        "Модели Gemini сейчас перегружены (503). Подожди пару секунд и попробуй снова.",
-      status: 503,
-    };
-  }
-  if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
-    return {
-      message: "Превышен лимит запросов к Gemini (429). Повтори попытку позже.",
-      status: 429,
-    };
-  }
-  return {
-    message: raw || "Ошибка анализа вакансии.",
-    status: 500,
-  };
-}
 
 function normalizeVerdict(value: unknown): "apply" | "maybe" | "risk" | "skip" {
   if (typeof value !== "string") return "maybe";
@@ -129,8 +88,6 @@ export async function POST(req: Request) {
       ? `Имя кандидата для подписи в письме: «${fullName}». Обязательно используй его и НЕ оставляй плейсхолдеры вроде [Ваше имя], [Ваше Ім'я], [Your Name].`
       : "Имя кандидата не указано: НЕ используй квадратные скобки и плейсхолдеры вроде [Ваше имя], [Ваше Ім'я], [Your Name] — заверши письмо естественно без имени.";
 
-    const ai = new GoogleGenAI({ apiKey });
-
     const prompt = [
       "Ты карьерный аналитик и технический рекрутер. Проанализируй вакансию строго под профиль кандидата.",
       "Верни ТОЛЬКО валидный JSON без markdown-обёртки со следующими полями:",
@@ -158,84 +115,35 @@ export async function POST(req: Request) {
       `Текст вакансии:\n${vacancyText}`,
     ].join("\n");
 
-    let usedModel: string | null = null;
-    let rawText = "";
-    let lastError: unknown = null;
-    let totalAttempts = 0;
+    const gemini = await callGeminiJson({
+      apiKey,
+      contents: prompt,
+      startedAt,
+    });
 
-    for (const model of MODEL_FALLBACK_CHAIN) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        totalAttempts += 1;
-        try {
-          const response = await ai.models.generateContent({
-            model,
-            contents: prompt,
-            config: {
-              responseMimeType: "application/json",
-            },
-          });
-
-          const blockReason = response.promptFeedback?.blockReason;
-          const finishReason = response.candidates?.[0]?.finishReason;
-          if (blockReason || finishReason === "SAFETY") {
-            return NextResponse.json(
-              {
-                error:
-                  "Запрос заблокирован фильтром безопасности Gemini. Проверь текст вакансии и попробуй снова.",
-                code: "SAFETY",
-              },
-              { status: 422, headers }
-            );
-          }
-
-          const text = response.text?.trim() ?? "";
-          if (text) {
-            rawText = text;
-            usedModel = model;
-            break;
-          }
-        } catch (err) {
-          lastError = err;
-          if (isRetryableError(err) && attempt === 0) {
-            await sleep(600);
-            continue;
-          }
-          break;
-        }
-      }
-      if (usedModel) break;
+    if (!gemini.ok) {
+      return NextResponse.json(
+        {
+          error:
+            "Запрос заблокирован фильтром безопасности Gemini. Проверь текст вакансии и попробуй снова.",
+          code: "SAFETY",
+        },
+        { status: 422, headers }
+      );
     }
 
-    if (!usedModel || !rawText) {
-      throw lastError ?? new Error("Все модели Gemini временно недоступны.");
-    }
-
-    const cleanedJson = rawText
-      .replace(/^```(?:json)?\s*/i, "")
-      .replace(/\s*```$/i, "")
-      .trim();
-
-    let jsonData: unknown;
-    try {
-      jsonData = JSON.parse(cleanedJson);
-    } catch {
+    const parsedJson = parseGeminiJsonObject(gemini.text);
+    if (!parsedJson.ok) {
       return NextResponse.json(
         { error: "Модель вернула невалидный JSON при анализе вакансии." },
         { status: 502, headers }
       );
     }
 
-    const rawObj =
-      jsonData && typeof jsonData === "object"
-        ? (jsonData as Record<string, unknown>)
-        : {};
-
-    const parsedScore = Number(
-      String(rawObj.fitScore ?? rawObj.matchPercent ?? 0).replace(/[^\d.]/g, "")
+    const rawObj = parsedJson.data;
+    const normalizedScore = clampScore(
+      rawObj.fitScore ?? rawObj.matchPercent ?? 0
     );
-    const normalizedScore = Number.isFinite(parsedScore)
-      ? Math.max(0, Math.min(100, Math.round(parsedScore)))
-      : 0;
 
     const normalizedPayload = {
       roleTitle:
@@ -276,17 +184,12 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         ...validated.data,
-        meta: {
-          model: usedModel,
-          durationMs: Date.now() - startedAt,
-          attempts: totalAttempts,
-          fallbackUsed: usedModel !== MODEL_FALLBACK_CHAIN[0],
-        },
+        meta: gemini.meta,
       },
       { status: 200, headers }
     );
   } catch (error) {
-    const formatted = formatError(error);
+    const formatted = formatGeminiError(error, "Ошибка анализа вакансии.");
     return NextResponse.json(
       { error: formatted.message },
       { status: formatted.status, headers }
